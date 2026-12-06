@@ -1004,6 +1004,181 @@ server.tool(
   }
 );
 
+// ─── TOOL: jira_create_project ───────────────────────────────────────────────
+//
+// Added 2026-12-05. Creates a TEAM-MANAGED project. Defaults to the software
+// kanban template on purpose: it ships with Task/Epic/Subtask and To Do /
+// In Progress / Done, so nothing else needs configuring before an epic clone.
+// Team-managed BUSINESS (task-tracking) projects have no Epic type, and Jira
+// has no public API to add one (JRACLOUD-87581), so they need a browser step.
+
+const SOFTWARE_TEAM_KANBAN = 'com.pyxis.greenhopper.jira:gh-simplified-agility-kanban';
+
+server.tool(
+  'jira_create_project',
+  'Create a team-managed Jira project (default: software kanban, which includes Epic and To Do / In Progress / Done). Reads the project back and reports style, issue types and statuses. Refuses if the key already exists.',
+  {
+    key: z.string().regex(/^[A-Z][A-Z0-9]{1,9}$/).describe('Project key, uppercase, 2-10 chars, e.g. FSSTMOB'),
+    name: z.string().describe('Project name, e.g. "Jane Doe - Team Member On Boarding"'),
+    description: z.string().optional().describe('Project description (plain text)'),
+    lead_account_id: z.string().optional().describe('Project lead accountId. Defaults to the owner of the API token.'),
+    project_type: z.enum(['software', 'business']).optional().default('software').describe('Project type key (default software)'),
+    template_key: z.string().optional().describe(`Project template key. Default ${SOFTWARE_TEAM_KANBAN} (team-managed kanban). Must match project_type.`),
+  },
+  async ({ key, name, description, lead_account_id, project_type, template_key }) => {
+    // Refuse on a key collision up front, with the naming-convention fallback.
+    const existing = await jiraFetch(`/rest/api/3/project/${key}`).catch(() => null);
+    if (existing?.key) {
+      throw new Error(`Project key ${key} already exists ("${existing.name}"). Nothing was created. Try ${key}1.`);
+    }
+    const leadAccountId = lead_account_id || (await jiraFetch('/rest/api/3/myself')).accountId;
+    const body = {
+      key,
+      name,
+      projectTypeKey: project_type,
+      projectTemplateKey: template_key || (project_type === 'software' ? SOFTWARE_TEAM_KANBAN : undefined),
+      leadAccountId,
+    };
+    if (!body.projectTemplateKey) throw new Error('template_key is required when project_type is not software.');
+    if (description) body.description = description;
+    const created = await jiraFetch('/rest/api/3/project', { method: 'POST', body: JSON.stringify(body) });
+
+    // Read back so the caller sees what Jira actually built (team- vs company-managed).
+    const p = await jiraFetch(`/rest/api/3/project/${created.key}?expand=issueTypes`);
+    const st = await jiraFetch(`/rest/api/3/project/${created.key}/statuses`);
+    const issueTypes = (p.issueTypes || []).map(t => t.name);
+    const statuses = [...new Set((st || []).flatMap(t => t.statuses.map(s => s.name)))];
+    return ok({
+      key: p.key,
+      id: p.id,
+      name: p.name,
+      url: `${JIRA_URL}/browse/${p.key}`,
+      team_managed: p.style === 'next-gen',
+      project_type: p.projectTypeKey,
+      issue_types: issueTypes,
+      statuses,
+      has_epic: issueTypes.includes('Epic'),
+      has_in_progress: statuses.includes('In Progress'),
+    });
+  }
+);
+
+// ─── TOOL: jira_clone_epic_to_project ────────────────────────────────────────
+//
+// Added 2026-12-05. Replaces the Deep Clone (marketplace app) browser step:
+// copies an epic and its direct children into another project, re-parenting
+// each child under the new epic. Copies summary, description (ADF as-is),
+// issue type, labels and assignee. No "CLONE - " prefix. New issues start in
+// the target's initial status. Attachments are NOT copied (reported instead).
+
+async function searchAll(jql, fields) {
+  const issues = [];
+  let nextPageToken;
+  do {
+    const data = await jiraFetch('/rest/api/3/search/jql', {
+      method: 'POST',
+      body: JSON.stringify({ jql, fields, maxResults: 100, ...(nextPageToken ? { nextPageToken } : {}) }),
+    });
+    issues.push(...(data.issues || []));
+    nextPageToken = data.nextPageToken;
+  } while (nextPageToken);
+  return issues;
+}
+
+server.tool(
+  'jira_clone_epic_to_project',
+  'Copy an epic and all its direct children into another project (e.g. an onboarding/offboarding template epic into a new per-person project). The target needs an Epic issue type. Use dry_run first to preview.',
+  {
+    source_epic_key: z.string().describe('Epic to copy, e.g. TEMPLATE2-3'),
+    target_project_key: z.string().describe('Destination project key, e.g. FSSTMOB'),
+    epic_summary: z.string().optional().describe('Summary for the new epic. Defaults to the source epic summary.'),
+    dry_run: z.boolean().optional().default(false).describe('If true, report what would be created and write nothing.'),
+  },
+  async ({ source_epic_key, target_project_key, epic_summary, dry_run }) => {
+    const fields = ['summary', 'description', 'issuetype', 'labels', 'assignee', 'attachment'];
+    const [epic] = await searchAll(`key = ${source_epic_key}`, fields);
+    if (!epic) throw new Error(`Source epic ${source_epic_key} not found.`);
+    if (epic.fields.issuetype.name !== 'Epic') throw new Error(`${source_epic_key} is a ${epic.fields.issuetype.name}, not an Epic.`);
+    const children = await searchAll(`parent = ${source_epic_key} ORDER BY rank ASC`, fields);
+
+    // Map issue types by NAME onto the target project's own type ids.
+    const target = await jiraFetch(`/rest/api/3/project/${target_project_key}?expand=issueTypes`);
+    const typeIds = Object.fromEntries((target.issueTypes || []).map(t => [t.name, t.id]));
+    const missing = [...new Set([epic, ...children].map(i => i.fields.issuetype.name))].filter(n => !typeIds[n]);
+    if (missing.length) {
+      throw new Error(`Target ${target_project_key} lacks issue type(s): ${missing.join(', ')}. Nothing was created. (Team-managed business projects have no Epic; add it in Project settings > Work types, or create the project as software.)`);
+    }
+    const withAttachments = children.filter(i => i.fields.attachment?.length).map(i => i.key);
+    if (dry_run) {
+      return ok({
+        dry_run: true,
+        target_project_key,
+        epic: { from: epic.key, summary: epic_summary || epic.fields.summary },
+        children: children.map(i => ({ from: i.key, type: i.fields.issuetype.name, summary: i.fields.summary })),
+        attachments_not_copied: withAttachments,
+      });
+    }
+
+    const build = (src, summary) => {
+      const f = {
+        project: { key: target_project_key },
+        summary,
+        issuetype: { id: typeIds[src.fields.issuetype.name] },
+      };
+      if (src.fields.description) f.description = src.fields.description;
+      if (src.fields.labels?.length) f.labels = src.fields.labels;
+      if (src.fields.assignee?.accountId) f.assignee = { accountId: src.fields.assignee.accountId };
+      return f;
+    };
+
+    const newEpic = await jiraFetch('/rest/api/3/issue', {
+      method: 'POST',
+      body: JSON.stringify({ fields: build(epic, epic_summary || epic.fields.summary) }),
+    });
+
+    const created = [];
+    const failed = [];
+    for (const child of children) {
+      try {
+        const f = build(child, child.fields.summary);
+        f.parent = { key: newEpic.key };
+        const res = await jiraFetch('/rest/api/3/issue', { method: 'POST', body: JSON.stringify({ fields: f }) });
+        // Team-managed projects can silently drop parent on create: verify, re-apply.
+        const back = await jiraFetch(`/rest/api/3/issue/${res.key}?fields=parent`);
+        if (back?.fields?.parent?.key !== newEpic.key) {
+          await jiraFetch(`/rest/api/3/issue/${res.key}`, { method: 'PUT', body: JSON.stringify({ fields: { parent: { key: newEpic.key } } }) });
+          const again = await jiraFetch(`/rest/api/3/issue/${res.key}?fields=parent`);
+          if (again?.fields?.parent?.key !== newEpic.key) {
+            failed.push({ from: child.key, created: res.key, error: 'created but parent link did not land' });
+            continue;
+          }
+        }
+        created.push({ from: child.key, key: res.key });
+      } catch (err) {
+        failed.push({ from: child.key, error: String(err.message || err) });
+      }
+    }
+
+    // Verify by count, not by trusting the loop. JQL search lags fresh writes by a
+    // few seconds (first test saw 21 of 24), so poll briefly before judging.
+    let landed = [];
+    for (let attempt = 0; attempt < 8; attempt++) {
+      landed = await searchAll(`parent = ${newEpic.key}`, ['summary']);
+      if (landed.length >= created.length) break;
+      await sleep(2000);
+    }
+    return ok({
+      success: failed.length === 0 && landed.length === children.length,
+      epic: { from: epic.key, key: newEpic.key, url: `${JIRA_URL}/browse/${newEpic.key}` },
+      children_expected: children.length,
+      children_under_new_epic: landed.length,
+      created,
+      failed,
+      attachments_not_copied: withAttachments,
+    });
+  }
+);
+
 // ─── START ───────────────────────────────────────────────────────────────────
 
 async function main() {
