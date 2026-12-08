@@ -26,7 +26,7 @@ Everything here is credential-free. You bring your own tokens, and nothing in th
 | Command | What it does |
 |---|---|
 | `/grill-me` | Interviews you one question at a time to extract what you know about a topic into a structured brainstorm file. |
-| `/handoff-session-fast` | Writes a quick handoff file a cold session can pick up from, with a paste-ready pointer. |
+| `/handoff-session` | Writes a quick handoff file a cold session can pick up from, with a paste-ready pointer. |
 | `/test-like-human` | Verifies a change by looking at the rendered output in its real destination via a visible browser, then posts the screenshot as proof. |
 | `/orchestrate-via-fable` | Runs a large build as a multi-agent org chart: a boss writes the standard and spec, cheap workers implement, independent checkers verify. Needs `agents/boss.md`, `agents/checker.md`, `agents/implementer.md`. |
 | `/critical-review` | Spawns an adversarial critic to attack a claim, diagnosis or plan before it gets acted on. Needs `agents/critic.md`. |
