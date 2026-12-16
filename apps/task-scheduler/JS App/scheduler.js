@@ -293,13 +293,19 @@ function getDopplerSecrets() {
 // manual re-auth. gh (and its credential helper) prefers GH_TOKEN over the keyring,
 // so inject the Doppler PAT (claude-mcps/prd_github since 2026-11-13, the same config
 // the GitHub MCP uses; the service token in its .env selects the config, so no
-// --project/--config flags) and the keyring stops mattering. Cached per process like _dopplerSecrets:
-// rotating the PAT needs a scheduler restart.
+// --project/--config flags) and the keyring stops mattering. Re-fetched at most every
+// GITHUB_PAT_TTL_MS so a PAT rotation is picked up without a restart (2026-12-15: a
+// process-lifetime cache kept injecting the revoked pre-rotation PAT and push-nested-repos
+// failed). A failed or empty fetch keeps the last good value.
 const GITHUB_ENV_PATH = path.join(__dirname, '..', '..', '..', '..', 'Tools', 'GitHub-MCP', '.env');
+const GITHUB_PAT_TTL_MS = 10 * 60 * 1000;
 let _githubPat = null;
+let _githubPatFetchedAt = 0;
 function getGithubPat() {
-  if (_githubPat !== null) return _githubPat;
-  _githubPat = '';
+  if (_githubPat !== null && Date.now() - _githubPatFetchedAt < GITHUB_PAT_TTL_MS) return _githubPat;
+  const prev = _githubPat || '';
+  _githubPat = prev;
+  _githubPatFetchedAt = Date.now();
   try {
     const tokenMatch = fs.readFileSync(GITHUB_ENV_PATH, 'utf8').match(/^DOPPLER_TOKEN=(.+)/m);
     if (!tokenMatch) {
@@ -310,10 +316,15 @@ function getGithubPat() {
       `"${resolveDopplerBin()}" secrets get GITHUB_PERSONAL_ACCESS_TOKEN --plain`,
       { env: { ...process.env, DOPPLER_TOKEN: tokenMatch[1].trim().replace(/^["']|["']$/g, '') }, encoding: 'utf8' }
     );
-    _githubPat = out.trim();
-    logScheduler(_githubPat ? 'Loaded GitHub PAT from Doppler for GH_TOKEN injection' : '!!! WARNING: GitHub PAT from Doppler was empty');
+    const fresh = out.trim();
+    if (!fresh) {
+      logScheduler(`!!! WARNING: GitHub PAT from Doppler was empty${prev ? ' — keeping previous PAT' : ''}`);
+    } else if (fresh !== prev) {
+      _githubPat = fresh;
+      logScheduler(prev ? 'GitHub PAT changed in Doppler — refreshed GH_TOKEN injection' : 'Loaded GitHub PAT from Doppler for GH_TOKEN injection');
+    }
   } catch (e) {
-    logScheduler(`!!! WARNING: GitHub PAT fetch failed (${e.message.split('\n')[0]}) — GH_TOKEN not injected`);
+    logScheduler(`!!! WARNING: GitHub PAT fetch failed (${e.message.split('\n')[0]})${prev ? ' — keeping previous PAT' : ' — GH_TOKEN not injected'}`);
   }
   return _githubPat;
 }
