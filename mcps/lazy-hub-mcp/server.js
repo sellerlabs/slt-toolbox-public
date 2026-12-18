@@ -20,7 +20,7 @@ import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js'
 import { ListToolsRequestSchema, CallToolRequestSchema } from '@modelcontextprotocol/sdk/types.js';
 import { resolve, dirname } from 'path';
 import { fileURLToPath } from 'url';
-import { readFileSync } from 'fs';
+import { readFileSync, existsSync } from 'fs';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 
@@ -63,6 +63,14 @@ function loadChildren() {
   }
   const out = {};
   for (const [key, cfg] of Object.entries(parsed.children || {})) {
+    // Mac and Windows share children.json. A child whose cwd is absent on this
+    // machine (folder not synced, or a Windows-only C:/ path on Mac) can never
+    // spawn, and its ENOENT retries pushed startup past the client's tools/list
+    // timeout. Skip it here so startup, on-demand spawns and rediscover all ignore it.
+    if (!existsSync(resolveDir(cfg.cwd))) {
+      process.stderr.write(`[lazy-hub] skipping ${key}: cwd not found on this machine (${cfg.cwd})\n`);
+      continue;
+    }
     out[key] = {
       command: cfg.command,
       args: cfg.args || [],
