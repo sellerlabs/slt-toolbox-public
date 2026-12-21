@@ -12,11 +12,11 @@ const dotenv = await import('dotenv');
 dotenv.config({ path: join(__dirname, '.env') });
 
 const BASE_URL = process.env.OPENROUTER_BASE_URL || 'https://openrouter.ai/api/v1';
-const DEFAULT_MODEL = process.env.OPENROUTER_DEFAULT_MODEL || 'openai/gpt-4o';
+const DEFAULT_MODEL = process.env.OPENROUTER_DEFAULT_MODEL || 'openai/gpt-6.1-terra';
 const MAX_PANEL = Number(process.env.OPENROUTER_MAX_PANEL || 4);
 
 // Models used by openrouter_panel when the caller does not name any.
-const DEFAULT_PANEL = ['openai/gpt-4o', 'google/gemini-2.5-pro', 'anthropic/claude-sonnet-4.5'];
+const DEFAULT_PANEL = ['openai/gpt-6.1-terra', 'google/gemini-3.8-flash', 'anthropic/claude-sonnet-5.5'];
 
 // OpenRouter uses these two optional headers for attribution on its public
 // leaderboards. Sent only when configured in .env.
@@ -162,12 +162,12 @@ server.registerTool('openrouter_chat', {
     prompt: z.string().min(1).describe('The user prompt / question'),
     system: z.string().optional().describe('Optional system prompt to steer the model'),
     model: z.string().optional()
-      .describe(`OpenRouter model id (default ${DEFAULT_MODEL}), e.g. google/gemini-2.5-pro, meta-llama/llama-3.3-70b-instruct`),
+      .describe(`OpenRouter model id (default ${DEFAULT_MODEL}), e.g. google/gemini-3.8-flash, meta-llama/llama-3.3-70b-instruct`),
     temperature: z.number().min(0).max(2).optional().describe('Sampling temperature (0-2)'),
     max_tokens: z.number().int().positive().optional()
       .describe('Max completion tokens. Reasoning models need headroom (1000+) or they return no visible text.'),
     images: z.array(z.string().min(1)).optional()
-      .describe('Images to send with the prompt: local file paths (jpg/jpeg/png/gif/webp, read and inlined) or https:// URLs. Requires a vision-capable model such as google/gemini-2.5-pro or openai/gpt-4o.'),
+      .describe('Images to send with the prompt: local file paths (jpg/jpeg/png/gif/webp, read and inlined) or https:// URLs. Requires a vision-capable model such as google/gemini-3.8-flash or openai/gpt-6.1-terra.'),
   },
 }, async ({ prompt, system, model, temperature, max_tokens, images }) => {
   const messages = [];
