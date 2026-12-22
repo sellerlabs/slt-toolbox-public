@@ -62,7 +62,9 @@ function loadChildren() {
     return null; // signal "bad file" so callers can fall back to last-good
   }
   const out = {};
-  for (const [key, cfg] of Object.entries(parsed.children || {})) {
+  for (const [key, base] of Object.entries(parsed.children || {})) {
+    // Optional "mac" block: fields that differ on macOS (paths outside the repo).
+    const cfg = process.platform === 'darwin' && base.mac ? { ...base, ...base.mac } : base;
     // Mac and Windows share children.json. A child whose cwd is absent on this
     // machine (folder not synced, or a Windows-only C:/ path on Mac) can never
     // spawn, and its ENOENT retries pushed startup past the client's tools/list

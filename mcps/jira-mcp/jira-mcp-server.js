@@ -67,8 +67,10 @@ async function jiraFetch(path, options = {}) {
     const text = await res.text().catch(() => res.statusText);
     throw new Error(`Jira API error ${res.status}: ${text}`);
   }
-  if (res.status === 204) return null;
-  return res.json();
+  // Some successes have no body without being a 204 (create issue link returns an empty 201).
+  // Only an empty body counts as success; malformed JSON still throws.
+  const text = await res.text();
+  return text.trim() ? JSON.parse(text) : null;
 }
 
 // Resolve the accountId to auto-assign new issues to. Defaults to the owner of

@@ -4,8 +4,13 @@ const fs = require('fs');
 const path = require('path');
 const https = require('https');
 
-const SCHEDULE_PATH = path.join(__dirname, '..', 'schedule.json');
-const LOGS_DIR = path.join(__dirname, '..', 'logs');
+// Per-host registry and state (2026-12-18, Mac scheduler). The Windows daemon uses the
+// defaults. The Mac launchd agent sets SCHEDULER_CONFIG=schedule.mac.json and
+// SCHEDULER_LOGS=logs-mac so its tasks never fire on Windows and its ledgers
+// (last-runs.json, one-time-*.json, which are git-tracked under logs/) never collide.
+const SCHEDULE_PATH = path.resolve(path.join(__dirname, '..'), process.env.SCHEDULER_CONFIG || 'schedule.json');
+const LOGS_DIR = path.resolve(path.join(__dirname, '..'), process.env.SCHEDULER_LOGS || 'logs');
+const IS_WIN = process.platform === 'win32';
 // Persistent ledger of each task's last successful run (epoch ms). Survives
 // process restarts so a fire missed *while the process was down* can be detected
 // and recovered on the next startup. node-cron's recoverMissedExecutions only
@@ -202,10 +207,15 @@ function resolveClaudeBin() {
   if (process.env.CLAUDE_BIN && fs.existsSync(process.env.CLAUDE_BIN)) {
     return process.env.CLAUDE_BIN;
   }
-  const candidates = [
+  const candidates = IS_WIN ? [
     ...USER_CLAUDE_PATHS,
     path.join(process.env.APPDATA || '', 'npm', 'claude.cmd'),
     path.join(process.env.APPDATA || '', 'npm', 'claude'),
+  ] : [
+    // macOS/Linux: native installer, then Homebrew/npm globals. launchd's PATH is minimal.
+    path.join(require('os').homedir(), '.local', 'bin', 'claude'),
+    '/opt/homebrew/bin/claude',
+    '/usr/local/bin/claude',
   ];
   for (const c of candidates) {
     if (c && fs.existsSync(c)) return c;
@@ -233,7 +243,11 @@ function resolveDopplerBin() {
     'Microsoft', 'WinGet', 'Packages',
     'Doppler.doppler_Microsoft.Winget.Source_8wekyb3d8bbwe', 'doppler.exe'
   );
-  return fs.existsSync(wingetBin) ? wingetBin : 'doppler';
+  if (fs.existsSync(wingetBin)) return wingetBin;
+  for (const p of ['/opt/homebrew/bin/doppler', '/usr/local/bin/doppler']) {
+    if (fs.existsSync(p)) return p;
+  }
+  return 'doppler';
 }
 
 // Cached across all task runs — fetched lazily on first use, then reused for the
@@ -346,12 +360,16 @@ function buildClaudeArgs(task, config) {
   const maxTurns = task.maxTurns || 50;
   // Build full shell command string to avoid Windows cmd.exe arg-quoting issues
   // (spawn with shell:true concatenates args without quoting, splitting multi-word prompts)
-  const escapedPrompt = prompt.replace(/"/g, '""'); // cmd.exe double-quote escaping
+  // POSIX /bin/sh would expand $ and backticks inside double quotes, so quote with
+  // single quotes there ('\'' closes, escapes, reopens).
+  const quotedPrompt = IS_WIN
+    ? `"${prompt.replace(/"/g, '""')}"` // cmd.exe double-quote escaping
+    : `'${prompt.replace(/'/g, `'\\''`)}'`;
   const modelFlag = task.model ? ` --model ${task.model}` : '';
   // CLAUDE_BIN is resolved to an absolute path (quoted in case it contains spaces)
   // so the spawn never relies on the inherited PATH of the restarting shell.
   const claudeBin = CLAUDE_BIN.includes(' ') ? `"${CLAUDE_BIN}"` : CLAUDE_BIN;
-  const command = `${claudeBin} -p "${escapedPrompt}" --settings .claude/scripts/settings.scheduled.json --max-turns ${maxTurns}${modelFlag}`;
+  const command = `${claudeBin} -p ${quotedPrompt} --settings .claude/scripts/settings.scheduled.json --max-turns ${maxTurns}${modelFlag}`;
   return {
     command,
     args: [],
@@ -472,6 +490,19 @@ function notifyTaskFailure(taskName, reason, logPath) {
   });
 }
 
+// Kills a timed-out task and everything it spawned. On Windows child.kill() only
+// ends the cmd.exe wrapper (shell: true), so until 2026-12-21 the real task kept
+// running for up to 48 more minutes, adding load. taskkill /T takes the whole tree.
+function killTaskTree(child, onError) {
+  if (!IS_WIN) {
+    try { process.kill(-child.pid, 'SIGTERM'); } catch { child.kill('SIGTERM'); }
+    return;
+  }
+  const taskkill = path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'taskkill.exe');
+  const killer = spawn(taskkill, ['/PID', String(child.pid), '/T', '/F'], { stdio: 'ignore', windowsHide: true });
+  killer.on('error', (e) => { onError(e); child.kill('SIGTERM'); });
+}
+
 // Runs the task process once.
 // Resolves with { exitCode, sawTransientError, sawSelfReportedFailure }.
 function runOnce(task, spawnConfig, env, logPath) {
@@ -488,7 +519,10 @@ function runOnce(task, spawnConfig, env, logPath) {
       shell: true,
       env,
       stdio: ['ignore', 'pipe', 'pipe'],
-      windowsHide: true
+      windowsHide: true,
+      // POSIX: own process group, so a timeout kills `claude` itself and not only
+      // the /bin/sh wrapper (which would orphan the real task).
+      detached: !IS_WIN
     });
 
     // Timeout handling
@@ -499,7 +533,10 @@ function runOnce(task, spawnConfig, env, logPath) {
         killedByTimeout = true;
         appendLog(logPath, `\nTIMEOUT: Task exceeded ${timeoutMs}ms, killing process`);
         logScheduler(`${task.name} timed out after ${timeoutMs}ms, killing`);
-        child.kill('SIGTERM');
+        killTaskTree(child, (e) => logScheduler(`!!! ${task.name} taskkill failed: ${e.message}`));
+        // A detached survivor can hold the pipes open, and 'close' would never fire,
+        // leaving the task "still in progress" for good. Let go of them after 30s.
+        setTimeout(() => { child.stdout.destroy(); child.stderr.destroy(); }, 30000).unref();
       }, timeoutMs);
     }
 
@@ -527,13 +564,14 @@ function runOnce(task, spawnConfig, env, logPath) {
       if (timeoutHandle) clearTimeout(timeoutHandle);
       // Our own timeout SIGTERM leaves code=null. If the task had already emitted
       // its report to stdout, treat it as success (exit 0) so a task that merely
-      // shuts down slowly stops showing a false exit 1.
-      if (killedByTimeout && sawStdout) {
+      // shuts down slowly stops showing a false exit 1. Claude tasks only: a command
+      // task prints progress as it goes, so output does not mean it finished.
+      if (killedByTimeout && sawStdout && task.type === 'claude') {
         appendLog(logPath, `\nNote: killed by timeout after producing output — treating as success.`);
         resolve({ exitCode: 0, sawTransientError, sawSelfReportedFailure, stdoutTail });
         return;
       }
-      resolve({ exitCode: code !== null ? code : 1, sawTransientError: sawTransientError && !sawNonRetryable, sawSelfReportedFailure, stdoutTail });
+      resolve({ exitCode: killedByTimeout ? (code || 1) : (code !== null ? code : 1), sawTransientError: sawTransientError && !sawNonRetryable, sawSelfReportedFailure, stdoutTail, timedOut: killedByTimeout });
     });
 
     child.on('error', (err) => {
@@ -676,7 +714,12 @@ async function executeTask(task, config) {
     if (result.exitCode === 0 && task.successPattern) {
       try {
         const plain = (result.stdoutTail || '').replace(/^[ \t>*_`#-]+/gm, '').replace(/[*_`]+[ \t]*$/gm, '');
-        missingSuccessLine = !new RegExp(task.successPattern, 'm').test(plain);
+        // Also accept a colon after the all-caps status token (2026-12-20: sd-9130 printed
+        // "SD9130-PROOF PASS: ..." against "^SD9130-PROOF (PASS|...) " and false-alerted).
+        // Tested as an alternative, not a rewrite, since "^RESULT: OK" expects the colon.
+        const noColon = plain.replace(/^([A-Z0-9][A-Z0-9 _.-]*[A-Z0-9])[*_`]*:[*_`]*(?=[ \t]|$)/gm, '$1');
+        const re = new RegExp(task.successPattern, 'm');
+        missingSuccessLine = !(re.test(plain) || re.test(noColon));
       } catch (e) {
         logScheduler(`!!! ${task.name} has an invalid successPattern (${e.message}); treating the run as failed`);
         missingSuccessLine = true;
@@ -704,6 +747,8 @@ async function executeTask(task, config) {
         ? 'Exited 0 but never printed its required success line, so the work most likely did not happen.'
         : selfReportedFailure
         ? 'Exited 0 but its own output reports it could not complete the work.'
+        : result.timedOut
+        ? `Timed out after ${Math.round((task.timeout !== undefined ? task.timeout : 900000) / 60000)} min and was stopped before finishing.`
         : `Exited with code ${result.exitCode}${result.sawTransientError ? ' after exhausting transient-error retries' : ''}.`;
       await notifyTaskFailure(task.name, reason, logPath);
     }
@@ -749,7 +794,15 @@ function loadAndSchedule() {
 
   // Schedule each enabled task
   const nextOneTime = [];
+  const cancelledOneTime = [];
   for (const task of config.tasks) {
+    // Deliberate cancel: set "cancelled": true instead of deleting the entry, so
+    // checkDroppedOneTime can tell it from an entry lost to a git/sync revert.
+    if (task.runAt && task.cancelled === true) {
+      cancelledOneTime.push(task);
+      continue;
+    }
+
     if (!task.enabled) {
       logScheduler(`Skipped (disabled): ${task.name}`);
       continue;
@@ -813,8 +866,14 @@ function loadAndSchedule() {
     logScheduler(`Scheduled: ${task.name} [${task.cron}] — ${task.description || ''}`);
   }
 
+  checkDroppedOneTime(oneTimeTasks, nextOneTime);
   oneTimeTasks = nextOneTime;
   oneTimeConfig = config;
+  for (const task of cancelledOneTime) {
+    if (runningTasks.has(task.name)) continue; // already fired; its own run archives it
+    claimOneTime(task); // also blocks a refire if git restores the old entry
+    archiveOneTime(task, { status: 'cancelled' });
+  }
   logScheduler(`${activeJobs.length} task(s) scheduled, ${oneTimeTasks.length} one-time job(s) queued`);
   return config;
 }
@@ -892,6 +951,50 @@ async function fireOneTime(task, config) {
   });
 }
 
+// Returns the basename of a task log showing a finished run at/after runAt, or null.
+function findPriorRunLog(task, dueMs) {
+  try {
+    const prefix = `${task.name}-`;
+    for (const f of fs.readdirSync(LOGS_DIR)) {
+      if (!f.startsWith(prefix) || !f.endsWith('.log')) continue;
+      // Exact name match: the rest must be just the YYYY-MM-DD stamp.
+      if (!/^\d{4}-\d{2}-\d{2}\.log$/.test(f.slice(prefix.length))) continue;
+      const p = path.join(LOGS_DIR, f);
+      if (fs.statSync(p).mtimeMs < dueMs - 60000) continue;
+      if (fs.readFileSync(p, 'utf8').includes('Run finished:')) return f;
+    }
+  } catch (e) {
+    logScheduler(`findPriorRunLog(${task.name}) failed (non-fatal): ${e.message}`);
+  }
+  return null;
+}
+
+// A one-time job that vanishes from schedule.json without running is lost
+// silently. Re-check after a grace period (a git autostash restores within
+// ~1 min) and alert only if it is still missing and has not run.
+const DROP_RECHECK_MS = 120000;
+function checkDroppedOneTime(prevTasks, nextTasks) {
+  const nextKeys = new Set(nextTasks.map(oneTimeKey));
+  const dropped = prevTasks.filter(t => !nextKeys.has(oneTimeKey(t)));
+  if (dropped.length === 0) return;
+  setTimeout(() => {
+    try {
+      const config = readJsonOr(SCHEDULE_PATH, { tasks: [] });
+      const live = new Set((config.tasks || []).map(oneTimeKey));
+      const claims = readJsonOr(ONE_TIME_CLAIMS_PATH, {});
+      for (const t of dropped) {
+        const key = oneTimeKey(t);
+        if (live.has(key) || claims[key] !== undefined || runningTasks.has(t.name)) continue;
+        if (findPriorRunLog(t, Date.parse(t.runAt))) continue;
+        logScheduler(`!!! One-time ${t.name} (runAt ${t.runAt}) disappeared from schedule.json without running`);
+        notifyTaskFailure(t.name, `One-time job removed from schedule.json before it ran (runAt ${t.runAt}). If this was not a deliberate removal, a git/sync revert may have dropped it: re-add it. To cancel without this alert, set "cancelled": true on the entry instead of deleting it.`, getLogPath('scheduler'));
+      }
+    } catch (e) {
+      logScheduler(`checkDroppedOneTime failed (non-fatal): ${e.message}`);
+    }
+  }, DROP_RECHECK_MS);
+}
+
 function oneTimeTick() {
   if (oneTimeTasks.length === 0) return;
   const claims = readJsonOr(ONE_TIME_CLAIMS_PATH, {});
@@ -906,6 +1009,18 @@ function oneTimeTick() {
       if (!runningTasks.has(task.name)) {
         archiveOneTime(task, { status: 'already-fired', firedAt: new Date(claims[key]).toISOString() });
       }
+      continue;
+    }
+
+    // Claims/history are reverted if git rewrites them (2026-12-20: a rebase
+    // abort in the workspace git-push task resurrected 3 already-run jobs and
+    // fired false "skipped" alerts). Task logs are gitignored, so they are the
+    // tamper-proof record: a finished run logged at/after runAt means it ran.
+    const priorLog = findPriorRunLog(task, due);
+    if (priorLog && !runningTasks.has(task.name)) {
+      claimOneTime(task);
+      logScheduler(`One-time ${task.name} already ran (found ${priorLog}); resurrected entry, archiving without re-run`);
+      archiveOneTime(task, { status: 'already-fired', logFile: priorLog, note: 'detected from task log' });
       continue;
     }
 
